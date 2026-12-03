@@ -377,7 +377,10 @@ set(HEADER_FILES
         include/quark/utils/CommandQueue.h
         include/quark/utils/Crc32c.h
         include/quark/utils/DateTime.h
+        include/quark/utils/FixedString.h
+        include/quark/utils/FlatMap.h
         include/quark/utils/FullDuplexShm.h
+        include/quark/utils/HashMap.h
         include/quark/utils/HwEndian.h
         include/quark/utils/InplaceFunction.h
         include/quark/utils/Journal.h
@@ -396,6 +399,8 @@ set(HEADER_FILES
 
         # third party header-only libs
         include/quark/third_party/inplace_function/inplace_function.h
+        include/quark/third_party/unordered_dense/stl.h
+        include/quark/third_party/unordered_dense/unordered_dense.h
         include/quark/third_party/SPSC_Queue/SPSCQueue.h
         include/quark/third_party/SPSC_Queue/SPSCQueueOPT.h
         include/quark/third_party/SPSC_Queue/SPSCVarQueue.h
@@ -421,6 +426,7 @@ set(SOURCE_FILES
         src/net/WsHandshake.cpp
 
         src/utils/DateTime.cpp
+        src/utils/JsonParser.cpp
         src/utils/MMapFile.cpp
         src/utils/System.cpp
 )

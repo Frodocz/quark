@@ -89,6 +89,22 @@ public:
         return json_parser_.iterate(padded_buf());
     }
 
+    // ---- cold paths: start-up files (configuration, symbol tables) read once
+
+    // A parser that preallocates and touches nothing: each parse sizes the buffers to its document. For
+    // documents parsed once at start-up, where the constructor's warm-up would only double the work (and,
+    // sized to a large file, cost milliseconds). Hot-path parsers keep the constructor above.
+    [[nodiscard]] static JsonParser cold() { return JsonParser{0}; }
+
+    // Reads the file at `path` into the internal padded buffer, in one pass and without an intermediate
+    // copy, and parses it there; the document is valid until the next parse. Cold path: it allocates to
+    // fit the file. A file that can't be opened or read (missing, a directory) is simdjson::IO_ERROR,
+    // with errno set by the failing call.
+    simdjson::simdjson_result<simdjson::ondemand::document> parse_file(const char* path);
+    simdjson::simdjson_result<simdjson::ondemand::document> parse_file(const std::string& path) {
+        return parse_file(path.c_str());
+    }
+
 private:
     // new[] only reserves address space, the first large document would page-fault on fresh pages.
     // Two synthetic documents of the full capacity fault them in up front: a token-dense array fills

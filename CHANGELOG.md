@@ -4,6 +4,26 @@ All notable changes to quark are listed here. quark follows [semantic versioning
 the major version changes with incompatible API or ABI changes, so `find_package(quark 1.0)` accepts
 any 1.x and `libquark.so.1` stays binary compatible across 1.x releases.
 
+## [1.3.1]
+
+### Added
+
+- `JsonParser::cold()`: a parser that preallocates and warms up nothing, for documents parsed once at start-up
+  (configuration, symbol files). The constructor's warm-up parses two synthetic documents of the full capacity,
+  which for a parser sized to a file only doubled the work.
+- `JsonParser::parse_file(path)`: reads a file into the parser's padded buffer in one pass (sized by `fstat`, no
+  intermediate copy) and parses it in place. A file that can't be opened or read is `simdjson::IO_ERROR`, with
+  `errno` set.
+- `quark/utils/HashMap.h`: `HashMap`, `HashSet` (ankerl::unordered_dense v5.3.3, vendored in
+  `third_party/unordered_dense`), and `StringHash` / `StringHashMap` / `StringViewHashMap` for string keys looked up
+  by `std::string_view` without allocating. Values are stored contiguously in insertion order; inserting or erasing
+  moves them, so references don't survive either (unlike std::unordered_map).
+- `quark/utils/FlatMap.h`: an ordered map in one sorted vector (binary search, appends for ascending inserts,
+  transparent lookup), for maps built once and read often.
+- `quark/utils/FixedString.h`: `FixedString<N>`, an inline, trivially copyable, NUL-terminated string of at most N
+  chars. A literal that is too long doesn't compile; `assign()` refuses a runtime string that doesn't fit; converts
+  to `std::string_view`.
+
 ## [1.3.0]
 
 ### Changed

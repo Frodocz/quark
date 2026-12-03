@@ -6,6 +6,7 @@
 #include "QuarkTest.h"
 
 #include <charconv>
+#include <cstdio>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -311,6 +312,81 @@ TEST_F(JsonParserTest, TinyInitialCapacitySkipsWarmUp) {
         ASSERT_EQ(doc["stream"].get_string().get(stream), simdjson::SUCCESS);
         EXPECT_EQ(stream, "btcusdt@depth@0ms");
     }
+}
+
+// cold(): nothing preallocated, each parse sizes the buffers to its document
+TEST_F(JsonParserTest, ColdParserGrowsToFit) {
+    JsonParser parser = JsonParser::cold();
+    for (const std::string* json : {&lines_[1], &lines_[0], &lines_[2]}) {
+        simdjson::ondemand::document doc;
+        ASSERT_EQ(parser.parse_copy(*json).get(doc), simdjson::SUCCESS);
+        simdjson::ondemand::json_type type{};
+        ASSERT_EQ(doc.type().get(type), simdjson::SUCCESS);
+        EXPECT_EQ(type, simdjson::ondemand::json_type::object);
+    }
+}
+
+class JsonParserFileTest : public JsonParserTest {
+protected:
+    void SetUp() override {
+        JsonParserTest::SetUp();
+        path_ = ::testing::TempDir() + "quark_json_parser_" +
+                ::testing::UnitTest::GetInstance()->current_test_info()->name() + ".json";
+    }
+    void TearDown() override { std::remove(path_.c_str()); }
+
+    void write(std::string_view text) const {
+        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        ASSERT_TRUE(out.good()) << path_;
+    }
+
+    std::string path_;
+};
+
+TEST_F(JsonParserFileTest, ParsesAFileLargerThanTheParser) {
+    write(lines_[0]);  // the 42KB snapshot
+    JsonParser parser = JsonParser::cold();
+    simdjson::ondemand::document doc;
+    ASSERT_EQ(parser.parse_file(path_).get(doc), simdjson::SUCCESS);
+    simdjson::ondemand::array asks;
+    ASSERT_EQ(doc["asks"].get_array().get(asks), simdjson::SUCCESS);
+    size_t count = 0;
+    ASSERT_EQ(asks.count_elements().get(count), simdjson::SUCCESS);
+    EXPECT_EQ(count, kSnapshotLevels);
+}
+
+TEST_F(JsonParserFileTest, ReusesTheParserAcrossFilesAndCopies) {
+    JsonParser parser{64};
+    for (const std::string* json : {&lines_[0], &lines_[1], &lines_[0]}) {
+        write(*json);
+        simdjson::ondemand::document doc;
+        ASSERT_EQ(parser.parse_file(path_.c_str()).get(doc), simdjson::SUCCESS);
+        simdjson::ondemand::json_type type{};
+        ASSERT_EQ(doc.type().get(type), simdjson::SUCCESS);
+        EXPECT_EQ(type, simdjson::ondemand::json_type::object);
+    }
+    simdjson::ondemand::document doc;
+    ASSERT_EQ(parser.parse_copy(lines_[1]).get(doc), simdjson::SUCCESS);
+    std::string_view stream;
+    ASSERT_EQ(doc["stream"].get_string().get(stream), simdjson::SUCCESS);
+    EXPECT_EQ(stream, "btcusdt@depth@0ms");
+}
+
+TEST_F(JsonParserFileTest, ReportsUnreadableFilesAsIoError) {
+    JsonParser parser = JsonParser::cold();
+    simdjson::ondemand::document doc;
+    EXPECT_EQ(parser.parse_file(path_ + ".missing").get(doc), simdjson::IO_ERROR);
+    EXPECT_EQ(parser.parse_file(::testing::TempDir()).get(doc), simdjson::IO_ERROR);  // a directory
+}
+
+TEST_F(JsonParserFileTest, ReportsAnEmptyFile) {
+    write("");
+    JsonParser parser = JsonParser::cold();
+    simdjson::ondemand::document doc;
+    simdjson::ondemand::json_type type{};
+    const auto err = parser.parse_file(path_).get(doc);
+    EXPECT_TRUE(err != simdjson::SUCCESS || doc.type().get(type) != simdjson::SUCCESS);
 }
 
 TEST_F(JsonParserTest, IsUsableAfterMove) {
