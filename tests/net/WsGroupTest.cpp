@@ -204,3 +204,94 @@ TEST(TestWsGroup, DedupUsesTheGivenKeyAndFallsBackToTheTextWhenItIsZero) {
     EXPECT_EQ(got.size(), 40u);  // each k once: keyed ones by key (texts differ), plain ones by text
     EXPECT_GE(keyed_calls, 80);
 }
+
+namespace {
+
+/// Accepts, answers pings, counts text frames; `accepted()` counts connections.
+TestServer::Handler counting(std::atomic<int>& texts) {
+    return [&texts](ServerConn& c, TestServer& s) {
+        c.accept_websocket();
+        while (!s.stopping()) {
+            auto f = c.read_frame();
+            if (!f) return;
+            if (f->opcode == WsOpcode::Ping) c.send_frame(WsOpcode::Pong, f->payload);
+            else if (f->opcode == WsOpcode::Text) ++texts;
+        }
+    };
+}
+
+}  // namespace
+
+// Venues close connections at a maximum age (Binance: 24 h). Planned reconnects come first, one session
+// at a time, so the group always has an open session to send on.
+TEST(TestWsGroup, SessionsReconnectInTurnBeforeTheirMaximumAge) {
+    std::atomic<int> got_a{0}, got_b{0};
+    TestServer a(counting(got_a)), b(counting(got_b));
+    EventLoop loop;
+    Pools p;
+    WsGroupOptions o{.sessions = 2, .dedup = false, .rotate_interval_ns = 0};
+    o.max_session_age_ns = 400'000'000;
+    o.recycle_drain_ns = 50'000'000;
+    o.recycle_check_ns = 10'000'000;
+    WsGroup<TcpSocket> g(loop, p.recv, p.send, o);
+    g.set_host("localhost");
+    g.connect([&] { return std::vector{a.endpoint(), b.endpoint()}; });
+    ASSERT_TRUE(run_until(loop, [&] { return g.open_count() == 2; }, 3000ms));
+    std::size_t least_open = 2;
+    int not_sent = 0;
+    const auto end = Clock::now() + 2000ms;
+    while (Clock::now() < end) {
+        least_open = std::min(least_open, g.open_count());
+        not_sent += g.send_best("order") != WsSendStatus::Ok;
+        loop.step();
+    }
+    EXPECT_GE(g.recycles(), 4u);  // ~2 s over a 400 ms age, two sessions
+    EXPECT_GE(a.accepted(), 3);
+    EXPECT_GE(b.accepted(), 3);
+    EXPECT_EQ(least_open, 1u);  // one at a time: never both down
+    EXPECT_EQ(not_sent, 0);
+}
+
+// Answers come back on the connection that was asked: a session due to reconnect gets no new
+// frames while it drains, if another session is open.
+TEST(TestWsGroup, SendBestAvoidsASessionDrainingBeforeItsReconnect) {
+    std::atomic<int> got_a{0}, got_b{0};
+    TestServer a(counting(got_a)), b(counting(got_b));
+    EventLoop loop;
+    Pools p;
+    WsGroupOptions o{.sessions = 2, .dedup = false, .rotate_interval_ns = 0};
+    o.max_session_age_ns = 600'000'000;  // session 0 is due after 300 ms, session 1 after 600 ms
+    o.recycle_drain_ns = 300'000'000;
+    o.recycle_check_ns = 10'000'000;
+    WsGroup<TcpSocket> g(loop, p.recv, p.send, o);
+    g.set_host("localhost");
+    g.connect([&] { return std::vector{a.endpoint(), b.endpoint()}; });
+    ASSERT_TRUE(run_until(loop, [&] { return g.open_count() == 2; }, 3000ms));
+    ASSERT_EQ(g.address(0), a.endpoint());
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(g.send_best("before"), WsSendStatus::Ok);  // no RTTs yet: the first session
+    ASSERT_TRUE(run_until(loop, [&] { return got_a.load() == 3; }, 2000ms));
+    ASSERT_TRUE(run_until(loop, [&] { return g.draining(0); }, 2000ms));
+    EXPECT_FALSE(g.draining(1));
+    for (int i = 0; i < 5; ++i) EXPECT_EQ(g.send_best("during"), WsSendStatus::Ok);
+    ASSERT_TRUE(run_until(loop, [&] { return got_b.load() == 5; }, 2000ms));
+    EXPECT_EQ(got_a.load(), 3);
+    ASSERT_TRUE(run_until(loop, [&] { return g.recycles() == 1 && g.open_count() == 2; }, 2000ms));
+    EXPECT_EQ(a.accepted(), 2);  // session 0 came back on its address
+}
+
+TEST(TestWsGroup, ASingleSessionReconnectsBeforeItsMaximumAgeToo) {
+    std::atomic<int> got{0};
+    TestServer a(counting(got));
+    EventLoop loop;
+    Pools p;
+    WsGroupOptions o{.sessions = 1, .dedup = false, .rotate_interval_ns = 0};
+    o.max_session_age_ns = 300'000'000;
+    o.recycle_drain_ns = 20'000'000;
+    o.recycle_check_ns = 10'000'000;
+    WsGroup<TcpSocket> g(loop, p.recv, p.send, o);
+    g.set_host("localhost");
+    g.connect([&] { return std::vector{a.endpoint()}; });
+    ASSERT_TRUE(run_until(loop, [&] { return g.open_count() == 1; }, 3000ms));
+    ASSERT_TRUE(run_until(loop, [&] { return a.accepted() >= 3; }, 3000ms));
+    EXPECT_GE(g.recycles(), 2u);
+}

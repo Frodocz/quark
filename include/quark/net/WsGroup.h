@@ -35,6 +35,15 @@ struct WsGroupOptions {
     /// text (~0.4 cycles/byte, before the first copy is delivered). Must tell different messages apart:
     /// two messages with one key are delivered once. 0: no key, the whole text is hashed.
     InplaceFunction<uint64_t(const WsMessage&), 32> dedup_key{};
+    /// Reconnect each session before it has been open this long; 0: never. Venues close connections at a
+    /// maximum age (Binance: 24 h), and a planned reconnect beats a forced one: one session at a time and,
+    /// with several, only while all the others are open, so the group never loses every session at once.
+    /// Session i's first deadline is at (i + 1) / sessions of the age, which keeps the reconnects apart.
+    int64_t max_session_age_ns = 0;
+    /// A session due to reconnect is first ranked last by send_best() for this long, so the answers to
+    /// what was sent on it arrive before it goes (a venue answers on the connection it was asked on).
+    int64_t recycle_drain_ns = 2'000'000'000;
+    int64_t recycle_check_ns = 1'000'000'000;  ///< how often the ages are checked
 };
 
 /// N WebSocket sessions to one host, each on its own address where the host has enough of them.
@@ -43,6 +52,7 @@ struct WsGroupOptions {
 ///   The slowest session is periodically reconnected elsewhere: first-arrival racing across IPs.
 /// - Order entry (no dedup): send_best() uses the open session with the lowest ping RTT; every
 ///   session's messages are delivered.
+/// - Either: sessions can be reconnected before a venue's maximum connection age (max_session_age_ns).
 /// Everything runs on the EventLoop's thread.
 template <Stream Transport>
 class WsGroup {
@@ -63,16 +73,29 @@ public:
                 if (s == WsState::Open) {
                     mem.opened_ns = loop_.now_ns();
                     mem.delay_ns = 0;
+                    mem.draining_since_ns = 0;
+                    if (opts_.max_session_age_ns > 0) {
+                        // the first deadlines spread over the age; later ones are the whole age
+                        const int64_t age = mem.opens++ == 0 ? opts_.max_session_age_ns / static_cast<int64_t>(members_.size()) *
+                                                                   static_cast<int64_t>(i + 1)
+                                                             : opts_.max_session_age_ns;
+                        mem.recycle_at_ns = mem.opened_ns + age;
+                    }
                     if (on_open_) on_open_(i);
-                } else if (s == WsState::Disconnected && on_close_) {
-                    on_close_(i);
+                } else if (s == WsState::Disconnected) {
+                    mem.draining_since_ns = 0;
+                    mem.recycle_at_ns = 0;
+                    if (on_close_) on_close_(i);
                 }
             });
             m->ws.set_endpoint_provider([this, i] { return address_for(i); });
         }
     }
 
-    ~WsGroup() { cancel_rotation(); }
+    ~WsGroup() {
+        cancel_rotation();
+        cancel_recycling();
+    }
 
     WsGroup(const WsGroup&) = delete;
     WsGroup& operator=(const WsGroup&) = delete;
@@ -105,17 +128,26 @@ public:
                 return true;
             }, loop_.now_ns() + opts_.rotate_interval_ns, opts_.rotate_interval_ns);
         }
+        if (opts_.max_session_age_ns > 0 && !recycle_timer_) {
+            const int64_t every = std::max<int64_t>(1, opts_.recycle_check_ns);
+            recycle_timer_ = loop_.timers().add_task("ws_group_recycle", [this] {
+                recycle();
+                return true;
+            }, loop_.now_ns() + every, every);
+        }
     }
 
     void close() {
         cancel_rotation();
+        cancel_recycling();
         for (auto& m : members_) m->ws.close();
     }
 
     using SendStatus = WsSendStatus;
     SendStatus send(std::size_t session, std::string_view text) { return members_[session]->ws.send_text(text); }
 
-    /// On the open session with the lowest ping RTT (unmeasured ones last); NotOpen if none is.
+    /// On the open session with the lowest ping RTT (unmeasured ones last, then one draining before its
+    /// planned reconnect); NotOpen if none is.
     /// If that session can't take the frame (WouldBlock: its queue is full, nothing was queued) the
     /// next one in RTT order is tried, and so on. Any other result is final: Dropped means the
     /// connection failed while the frame was being written, so the venue may have it, and sending
@@ -127,14 +159,17 @@ public:
         for (;;) {
             Session* best = nullptr;
             std::size_t best_i = 0;
+            bool best_draining = true;
             int64_t best_rtt = std::numeric_limits<int64_t>::max();
             for (std::size_t i = 0; i < members_.size(); ++i) {
                 Session& ws = members_[i]->ws;
                 if ((i < kMaxTried && tried[i]) || !ws.is_open()) continue;
+                const bool draining = members_[i]->draining_since_ns != 0;
                 const int64_t rtt = ws.last_rtt_ns() > 0 ? ws.last_rtt_ns() : std::numeric_limits<int64_t>::max() - 1;
-                if (best == nullptr || rtt < best_rtt) {
+                if (best == nullptr || (draining == best_draining ? rtt < best_rtt : !draining)) {
                     best = &ws;
                     best_i = i;
+                    best_draining = draining;
                     best_rtt = rtt;
                 }
             }
@@ -154,6 +189,10 @@ public:
     [[nodiscard]] const Endpoint& address(std::size_t i) const { return members_[i]->ep; }
     /// Average delay of a session's copies behind the first ones (dedup only).
     [[nodiscard]] double delay_ns(std::size_t i) const { return members_[i]->delay_ns; }
+    /// The session is draining before a planned reconnect (send_best() ranks it last).
+    [[nodiscard]] bool draining(std::size_t i) const { return members_[i]->draining_since_ns != 0; }
+    /// Planned reconnects so far (max_session_age_ns).
+    [[nodiscard]] uint64_t recycles() const noexcept { return recycles_; }
 
 private:
     struct Member {
@@ -161,6 +200,9 @@ private:
         Endpoint ep;
         int64_t opened_ns = 0;
         double delay_ns = 0;
+        int64_t recycle_at_ns = 0;      ///< its planned reconnect is due (0: not open)
+        int64_t draining_since_ns = 0;  ///< ranked last by send_best() since, before that reconnect
+        uint64_t opens = 0;
         Member(EventLoop& l, BufferPool& r, BufferPool& s, const WsSessionOptions& o) : ws{l, r, s, o} {}
     };
 
@@ -173,6 +215,8 @@ private:
     SessionHandler on_open_;
     SessionHandler on_close_;
     TimerId rotate_timer_{};
+    TimerId recycle_timer_{};
+    uint64_t recycles_ = 0;
 
     void deliver(std::size_t i, const WsMessage& m) {
         if (!opts_.dedup) {
@@ -216,6 +260,40 @@ private:
             slowest->ws.connect(ep);
             return;
         }
+    }
+
+    /// One planned reconnect at a time: a draining session goes once drained; otherwise the most overdue
+    /// open session starts draining, if every other session is open.
+    void recycle() {
+        const int64_t now = loop_.now_ns();
+        for (std::size_t i = 0; i < members_.size(); ++i) {
+            Member& m = *members_[i];
+            if (m.draining_since_ns == 0) continue;
+            if (now - m.draining_since_ns < opts_.recycle_drain_ns) return;
+            QUARK_LOG_INFO("ws group: session {} reconnects after {} s open (planned, before the venue's limit)", i,
+                           (now - m.opened_ns) / 1'000'000'000);
+            m.draining_since_ns = 0;
+            m.recycle_at_ns = 0;
+            ++recycles_;
+            m.ws.connect(address_for(i));
+            return;
+        }
+        Member* due = nullptr;
+        for (auto& m : members_) {
+            if (!m->ws.is_open()) {
+                if (members_.size() > 1) return;  // another one is down: wait until it's back
+                continue;
+            }
+            if (m->recycle_at_ns != 0 && now >= m->recycle_at_ns && (due == nullptr || m->recycle_at_ns < due->recycle_at_ns)) {
+                due = m.get();
+            }
+        }
+        if (due != nullptr) due->draining_since_ns = std::max<int64_t>(now, 1);
+    }
+
+    void cancel_recycling() {
+        if (recycle_timer_) loop_.timers().cancel(recycle_timer_);
+        recycle_timer_ = kInvalidTimerId;
     }
 
     void cancel_rotation() {
