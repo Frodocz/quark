@@ -4,6 +4,32 @@ All notable changes to quark are listed here. quark follows [semantic versioning
 the major version changes with incompatible API or ABI changes, so `find_package(quark 1.0)` accepts
 any 1.x and `libquark.so.1` stays binary compatible across 1.x releases.
 
+## [1.3.2]
+
+### Added
+
+- `quark/utils/LoopWatchdog.h`: `LoopWatchdog` finds stuck loops. A thread of its own reads each watched
+  `LoopHeartbeat` every `check_interval_ns` and reports a step that has run past `stall_ns` (`LoopStall`,
+  `over = false`, while it still runs), then once more when the loop moves on (`over = true`, with the whole
+  duration). The default handler logs an error, then a warning. A loop marked waiting isn't stalled. `stalls()`
+  counts them.
+- `quark/utils/LoopHeartbeat.h`: `LoopHeartbeat` holds a loop thread's current step start time (or `kWaiting`), on a
+  cache line of its own, for a `LoopWatchdog` to read. It costs one relaxed store per step.
+- `EventLoop::heartbeat()`: each step publishes its start time. A Poller-mode step marks the loop waiting while
+  it blocks for events, and `run()` does too once it returns. The busy-poll step is unchanged at 11.0 ns.
+- `WsGroup`: `WsGroupOptions::session_ready_required`. With it, a session isn't used until `set_ready(i, true)`, e.g.
+  once the venue has answered a login on it (Binance's `session.logon`). Until then `send_best()` skips it, and a
+  planned reconnect waits for it as for a session that is down. A reconnect makes it not ready again. New
+  `ready(i)` and `ready_count()`.
+- `WsGroup`: `WsGroupOptions::max_session_age_ns` reconnects each session before the venue's maximum connection
+  age (Binance: 24 h). Reconnects go one session at a time, and with several sessions only while all the
+  others are open. A session due to reconnect is first ranked last by `send_best()` for `recycle_drain_ns`, so its
+  pending answers arrive before it goes.
+
+### Changed
+
+- `EventLoop` now holds a `LoopHeartbeat`, which makes it 64-byte aligned and one cache line larger.
+
 ## [1.3.1]
 
 ### Added

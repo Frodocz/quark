@@ -5,6 +5,7 @@
 #include "quark/QuarkLog.h"
 #include "quark/net/Poller.h"
 #include "quark/utils/InplaceFunction.h"
+#include "quark/utils/LoopHeartbeat.h"
 #include "quark/utils/RdtscClock.h"
 #include "quark/utils/TimerQueue.h"
 
@@ -128,6 +129,7 @@ public:
     /// (Poller mode) or timers fired. Idle steps can be spent on housekeeping.
     QUARK_ATTRIBUTE_HOT bool step() {
         now_ns_ = RdtscClock::steady_ns();
+        heartbeat_.beat(now_ns_);
         worked_ = false;
         if (step_hook_) step_hook_();
         if (cfg_.busy_poll) {
@@ -141,12 +143,16 @@ public:
                 const int64_t until_timer = std::max<int64_t>(timers_.next_expiry_ns() - now_ns_, 0);
                 if (timeout < 0 || until_timer < timeout) timeout = until_timer;
             }
+            if (timeout != 0) heartbeat_.waiting();  // blocking for events isn't a stall
             dispatch_count_ = poller_.wait(events_, cfg_.max_events, timeout);
             if (dispatch_count_ < 0) [[unlikely]] {
                 on_wait_error();
                 dispatch_count_ = 0;
             }
-            if (timeout != 0) now_ns_ = RdtscClock::steady_ns();  // the wait may have blocked
+            if (timeout != 0) {  // the wait may have blocked
+                now_ns_ = RdtscClock::steady_ns();
+                heartbeat_.beat(now_ns_);
+            }
             for (dispatch_idx_ = 0; dispatch_idx_ < dispatch_count_; ++dispatch_idx_) {
                 if (auto* p = static_cast<Pollable*>(events_[dispatch_idx_].token)) p->on_ready(events_[dispatch_idx_].flags);
             }
@@ -171,12 +177,16 @@ public:
 #else
         while (running_.load(std::memory_order_relaxed)) step();
 #endif
+        heartbeat_.waiting();  // not running: not stalled
     }
 
     /// Makes run() return after the current step. Callable from any thread.
     void stop() noexcept { running_.store(false, std::memory_order_relaxed); }
 
     [[nodiscard]] bool busy_poll() const noexcept { return cfg_.busy_poll; }
+    /// The start time of the current step, for a LoopWatchdog on another thread (waiting while a
+    /// Poller-mode step blocks for events, and once run() returned).
+    [[nodiscard]] const LoopHeartbeat& heartbeat() const noexcept { return heartbeat_; }
     [[nodiscard]] std::size_t size() const noexcept {
         return static_cast<std::size_t>(std::count_if(pollables_.begin(), pollables_.end(), [](auto* p) { return p != nullptr; }));
     }
@@ -212,6 +222,7 @@ private:
     TimerQueue timers_;
     StepHook step_hook_;
     int64_t now_ns_{0};
+    LoopHeartbeat heartbeat_;
     bool removed_{false};
     bool wait_error_logged_{false};
     std::atomic<bool> running_{false};

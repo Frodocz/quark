@@ -387,6 +387,8 @@ set(HEADER_FILES
         include/quark/utils/JsonParser.h
         include/quark/utils/LatencyHistogram.h
         include/quark/utils/LatencyRecorder.h
+        include/quark/utils/LoopHeartbeat.h
+        include/quark/utils/LoopWatchdog.h
         include/quark/utils/MemoryArena.h
         include/quark/utils/MMapFile.h
         include/quark/utils/RateLimiter.h

@@ -44,6 +44,10 @@ struct WsGroupOptions {
     /// what was sent on it arrive before it goes (a venue answers on the connection it was asked on).
     int64_t recycle_drain_ns = 2'000'000'000;
     int64_t recycle_check_ns = 1'000'000'000;  ///< how often the ages are checked
+    /// A session that opens isn't ready until set_ready(i, true), e.g. once the venue has answered a login
+    /// on it (Binance's session.logon): send_best() skips it, and a planned reconnect waits for it as for a
+    /// session that is down. A reconnect makes it not ready again. false: an open session is ready.
+    bool session_ready_required = false;
 };
 
 /// N WebSocket sessions to one host, each on its own address where the host has enough of them.
@@ -53,6 +57,7 @@ struct WsGroupOptions {
 /// - Order entry (no dedup): send_best() uses the open session with the lowest ping RTT; every
 ///   session's messages are delivered.
 /// - Either: sessions can be reconnected before a venue's maximum connection age (max_session_age_ns).
+/// - Either: sessions can need a login before they're used (session_ready_required, set_ready()).
 /// Everything runs on the EventLoop's thread.
 template <Stream Transport>
 class WsGroup {
@@ -70,6 +75,7 @@ public:
             m->ws.on_message([this, i](const WsMessage& msg) { deliver(i, msg); });
             m->ws.on_state([this, i](WsState s) {
                 Member& mem = *members_[i];
+                mem.ready = false;  // a new connection: logged on again if that's required
                 if (s == WsState::Open) {
                     mem.opened_ns = loop_.now_ns();
                     mem.delay_ns = 0;
@@ -146,7 +152,7 @@ public:
     using SendStatus = WsSendStatus;
     SendStatus send(std::size_t session, std::string_view text) { return members_[session]->ws.send_text(text); }
 
-    /// On the open session with the lowest ping RTT (unmeasured ones last, then one draining before its
+    /// On the ready session with the lowest ping RTT (unmeasured ones last, then one draining before its
     /// planned reconnect); NotOpen if none is.
     /// If that session can't take the frame (WouldBlock: its queue is full, nothing was queued) the
     /// next one in RTT order is tried, and so on. Any other result is final: Dropped means the
@@ -163,7 +169,7 @@ public:
             int64_t best_rtt = std::numeric_limits<int64_t>::max();
             for (std::size_t i = 0; i < members_.size(); ++i) {
                 Session& ws = members_[i]->ws;
-                if ((i < kMaxTried && tried[i]) || !ws.is_open()) continue;
+                if ((i < kMaxTried && tried[i]) || !ready(i)) continue;
                 const bool draining = members_[i]->draining_since_ns != 0;
                 const int64_t rtt = ws.last_rtt_ns() > 0 ? ws.last_rtt_ns() : std::numeric_limits<int64_t>::max() - 1;
                 if (best == nullptr || (draining == best_draining ? rtt < best_rtt : !draining)) {
@@ -185,6 +191,22 @@ public:
     [[nodiscard]] std::size_t open_count() const noexcept {
         return static_cast<std::size_t>(std::count_if(members_.begin(), members_.end(), [](const auto& m) { return m->ws.is_open(); }));
     }
+    /// Marks an open session ready (or not) for send_best(), with session_ready_required. Ignored for a
+    /// session that isn't open: it may have reconnected since the login was sent.
+    void set_ready(std::size_t i, bool ready) noexcept {
+        Member& m = *members_[i];
+        m.ready = ready && m.ws.is_open();
+    }
+    /// Open and, with session_ready_required, marked ready.
+    [[nodiscard]] bool ready(std::size_t i) const noexcept {
+        const Member& m = *members_[i];
+        return m.ws.is_open() && (m.ready || !opts_.session_ready_required);
+    }
+    [[nodiscard]] std::size_t ready_count() const noexcept {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < members_.size(); ++i) n += ready(i) ? 1 : 0;
+        return n;
+    }
     [[nodiscard]] Session& session(std::size_t i) { return members_[i]->ws; }
     [[nodiscard]] const Endpoint& address(std::size_t i) const { return members_[i]->ep; }
     /// Average delay of a session's copies behind the first ones (dedup only).
@@ -203,6 +225,7 @@ private:
         int64_t recycle_at_ns = 0;      ///< its planned reconnect is due (0: not open)
         int64_t draining_since_ns = 0;  ///< ranked last by send_best() since, before that reconnect
         uint64_t opens = 0;
+        bool ready = false;             ///< set_ready() since it opened
         Member(EventLoop& l, BufferPool& r, BufferPool& s, const WsSessionOptions& o) : ws{l, r, s, o} {}
     };
 
@@ -279,9 +302,10 @@ private:
             return;
         }
         Member* due = nullptr;
-        for (auto& m : members_) {
-            if (!m->ws.is_open()) {
-                if (members_.size() > 1) return;  // another one is down: wait until it's back
+        for (std::size_t i = 0; i < members_.size(); ++i) {
+            const auto& m = members_[i];
+            if (!ready(i)) {
+                if (members_.size() > 1) return;  // another one is down (or not logged on): wait until it's back
                 continue;
             }
             if (m->recycle_at_ns != 0 && now >= m->recycle_at_ns && (due == nullptr || m->recycle_at_ns < due->recycle_at_ns)) {

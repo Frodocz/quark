@@ -295,3 +295,79 @@ TEST(TestWsGroup, ASingleSessionReconnectsBeforeItsMaximumAgeToo) {
     ASSERT_TRUE(run_until(loop, [&] { return a.accepted() >= 3; }, 3000ms));
     EXPECT_GE(g.recycles(), 2u);
 }
+
+// A venue that authenticates each connection (Binance's session.logon): a session that opened isn't
+// used for orders until its login is answered, and a reconnect needs a new one.
+TEST(TestWsGroup, SendBestSkipsSessionsNotReadyYet) {
+    std::atomic<int> got_a{0}, got_b{0};
+    // b drops the connection after its first frame: the session reconnects, not ready again
+    auto closes_after_one = [&got_b](ServerConn& c, TestServer& s) {
+        c.accept_websocket();
+        while (!s.stopping()) {
+            auto f = c.read_frame();
+            if (!f) return;
+            if (f->opcode == WsOpcode::Ping) c.send_frame(WsOpcode::Pong, f->payload);
+            else if (f->opcode == WsOpcode::Text && ++got_b == 1) return;
+        }
+    };
+    TestServer a(counting(got_a)), b(closes_after_one);
+    EventLoop loop;
+    Pools p;
+    WsGroupOptions o{.sessions = 2, .dedup = false, .rotate_interval_ns = 0, .session_ready_required = true};
+    WsGroup<TcpSocket> g(loop, p.recv, p.send, o);
+    std::vector<std::size_t> opened;
+    g.on_open([&](std::size_t i) { opened.push_back(i); });
+    g.set_host("localhost");
+    g.connect([&] { return std::vector{a.endpoint(), b.endpoint()}; });
+    ASSERT_TRUE(run_until(loop, [&] { return g.open_count() == 2; }, 3000ms));
+    EXPECT_EQ(g.ready_count(), 0u);
+    EXPECT_FALSE(g.ready(0));
+    EXPECT_EQ(g.send_best("order"), WsSendStatus::NotOpen);  // open, but not logged on
+    EXPECT_EQ(g.send(1, "login"), WsSendStatus::Ok);       // send() to a session isn't gated
+    ASSERT_TRUE(run_until(loop, [&] { return opened.size() == 3; }, 3000ms));  // b dropped it and came back
+    EXPECT_EQ(got_b.load(), 1);
+    g.set_ready(0, true);
+    EXPECT_TRUE(g.ready(0));
+    EXPECT_FALSE(g.ready(1));  // reopened: not ready again
+    EXPECT_EQ(g.ready_count(), 1u);
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(g.send_best("order"), WsSendStatus::Ok);
+    ASSERT_TRUE(run_until(loop, [&] { return got_a.load() == 3; }, 2000ms));
+    EXPECT_EQ(got_b.load(), 1);
+    g.set_ready(0, false);
+    EXPECT_EQ(g.send_best("order"), WsSendStatus::NotOpen);
+}
+
+// Without the option, an open session is ready.
+TEST(TestWsGroup, OpenSessionsAreReadyByDefault) {
+    std::atomic<int> got{0};
+    TestServer a(counting(got));
+    EventLoop loop;
+    Pools p;
+    WsGroup<TcpSocket> g(loop, p.recv, p.send, {.sessions = 1, .dedup = false, .rotate_interval_ns = 0});
+    g.set_host("localhost");
+    g.connect([&] { return std::vector{a.endpoint()}; });
+    ASSERT_TRUE(run_until(loop, [&] { return g.open_count() == 1; }, 3000ms));
+    EXPECT_TRUE(g.ready(0));
+    EXPECT_EQ(g.ready_count(), 1u);
+}
+
+// A planned reconnect waits while another session is open but not ready: it would leave none to send on.
+TEST(TestWsGroup, PlannedReconnectWaitsForTheOthersToBeReady) {
+    std::atomic<int> got_a{0}, got_b{0};
+    TestServer a(counting(got_a)), b(counting(got_b));
+    EventLoop loop;
+    Pools p;
+    WsGroupOptions o{.sessions = 2, .dedup = false, .rotate_interval_ns = 0, .session_ready_required = true};
+    o.max_session_age_ns = 200'000'000;
+    o.recycle_drain_ns = 10'000'000;
+    o.recycle_check_ns = 10'000'000;
+    WsGroup<TcpSocket> g(loop, p.recv, p.send, o);
+    g.set_host("localhost");
+    g.connect([&] { return std::vector{a.endpoint(), b.endpoint()}; });
+    ASSERT_TRUE(run_until(loop, [&] { return g.open_count() == 2; }, 3000ms));
+    g.set_ready(0, true);  // session 1 never logs on
+    run_until(loop, [] { return false; }, 600ms);
+    EXPECT_EQ(g.recycles(), 0u);
+    g.set_ready(1, true);
+    ASSERT_TRUE(run_until(loop, [&] { return g.recycles() >= 1; }, 2000ms));
+}
