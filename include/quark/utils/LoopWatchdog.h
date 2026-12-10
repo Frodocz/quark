@@ -6,6 +6,7 @@
 #include "quark/utils/InplaceFunction.h"
 #include "quark/utils/LoopHeartbeat.h"
 #include "quark/utils/RdtscClock.h"
+#include "quark/utils/System.h"
 
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,7 @@ QUARK_BEGIN_NAMESPACE
 struct LoopWatchdogOptions {
     int64_t stall_ns = 50'000'000;          ///< a step running this long is a stall
     int64_t check_interval_ns = 5'000'000;  ///< how often the heartbeats are read (the report's resolution)
+    FixedString<15> thread_name{"loop_watchdog"};  ///< as top / ps / gdb show it
 };
 
 /// A loop's step ran too long (over = false, once, while it still runs), or the loop moved on after
@@ -102,6 +104,7 @@ private:
     }
 
     void run() {
+        (void)set_thread_name(opts_.thread_name.view());
         std::unique_lock lock(mu_);
         while (!cv_.wait_for(lock, std::chrono::nanoseconds(opts_.check_interval_ns), [this] { return stopping_; })) {
             lock.unlock();

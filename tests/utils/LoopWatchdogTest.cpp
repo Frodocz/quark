@@ -1,6 +1,7 @@
 #include "quark/utils/LoopWatchdog.h"
 #include "quark/net/EventLoop.h"
 #include "quark/utils/RdtscClock.h"
+#include "ThreadNames.h"
 #include "gtest/gtest.h"
 
 #include <atomic>
@@ -153,4 +154,17 @@ TEST(TestLoopWatchdog, StopIsIdempotentAndTheDestructorStops) {
     w.stop();
     w.stop();
     LoopWatchdog never_started(kFast);
+}
+
+// Its thread shows in top / ps / gdb by name: loop_watchdog unless the options name it.
+TEST(TestLoopWatchdog, ItsThreadIsNamed) {
+    LoopWatchdog unnamed(kFast);
+    unnamed.start();
+    EXPECT_TRUE(test::has_thread_named("loop_watchdog"));
+    unnamed.stop();
+    LoopWatchdogOptions opts = kFast;
+    opts.thread_name = "md_watchdog";
+    LoopWatchdog named(opts);
+    named.start();
+    EXPECT_TRUE(test::has_thread_named("md_watchdog"));
 }

@@ -20,7 +20,7 @@
 
 constexpr inline int QUARK_VERSION_MAJOR{1};
 constexpr inline int QUARK_VERSION_MINOR{3};
-constexpr inline int QUARK_VERSION_PATCH{2};
+constexpr inline int QUARK_VERSION_PATCH{3};
 
 QUARK_BEGIN_NAMESPACE
 

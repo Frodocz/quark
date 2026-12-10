@@ -4,6 +4,17 @@ All notable changes to quark are listed here. quark follows [semantic versioning
 the major version changes with incompatible API or ABI changes, so `find_package(quark 1.0)` accepts
 any 1.x and `libquark.so.1` stays binary compatible across 1.x releases.
 
+## [1.3.3]
+
+### Added
+
+- `LoopWatchdogOptions::thread_name` (a `FixedString<15>`, default `loop_watchdog`): the watchdog's thread is
+  named so `top`, `ps` and `gdb` show it. A process watching several loops can tell its watchdogs apart.
+
+### Changed
+
+- `net::Resolver`'s thread is named `dns_resolver` (it showed the process's name). No API or ABI change.
+
 ## [1.3.2]
 
 ### Added

@@ -1,4 +1,5 @@
 #include "quark/net/Resolver.h"
+#include "ThreadNames.h"
 #include "gtest/gtest.h"
 
 using namespace quark::net;
@@ -25,4 +26,10 @@ TEST(TestResolver, RefreshKeepsRunningAndStopsCleanly) {
     const auto id = dns.watch("localhost", 80);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_FALSE(dns.endpoints(id).empty());
+}
+
+// Its thread shows in top / ps / gdb as dns_resolver.
+TEST(TestResolver, ItsThreadIsNamed) {
+    Resolver dns;
+    EXPECT_TRUE(quark::test::has_thread_named("dns_resolver"));
 }

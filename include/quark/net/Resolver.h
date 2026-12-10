@@ -16,8 +16,8 @@ QUARK_BEGIN_NAMESPACE
 
 namespace net {
 
-/// Keeps the IPv4 addresses of a few hosts fresh on its own thread, so getaddrinfo (blocking)
-/// never runs on an event loop thread. A failed lookup keeps the last good addresses.
+/// Keeps the IPv4 addresses of a few hosts fresh on its own thread (named "dns_resolver"), so
+/// getaddrinfo (blocking) never runs on an event loop thread. A failed lookup keeps the last good addresses.
 ///
 ///   Resolver dns;
 ///   const auto id = dns.watch("fstream.binance.com", 443);   // startup: resolves once, blocking

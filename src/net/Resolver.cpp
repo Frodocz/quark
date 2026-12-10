@@ -1,6 +1,7 @@
 #include "quark/net/Resolver.h"
 
 #include "quark/QuarkLog.h"
+#include "quark/utils/System.h"
 
 #include <chrono>
 #include <utility>
@@ -40,6 +41,7 @@ Endpoint Resolver::next(std::size_t id) {
 }
 
 void Resolver::run() {
+    (void)set_thread_name("dns_resolver");  // as top / ps / gdb show it
     std::unique_lock lock(mu_);
     while (!cv_.wait_for(lock, std::chrono::nanoseconds(refresh_ns_), [this] { return stop_; })) {
         std::vector<std::pair<std::string, uint16_t>> names;
