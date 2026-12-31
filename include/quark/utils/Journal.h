@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <span>
 #include <string>
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -25,6 +27,8 @@
 QUARK_BEGIN_NAMESPACE
 
 /// Append-only record log in a preallocated, memory-mapped file: an append is a memcpy, no syscall.
+/// The file's blocks are allocated when it is opened (`preallocate`): a write into a hole of a mapped
+/// sparse file on a full disk raises SIGBUS, so a full disk fails the constructor instead.
 ///
 /// Each record is `Header{size, crc, seq}` + payload, padded to 8 bytes; seq counts from 1 per file.
 /// Opening an existing file scans it and resumes after the last valid record: a record cut short by
@@ -40,6 +44,10 @@ QUARK_BEGIN_NAMESPACE
 /// `prefault_bytes` ahead are write-faulted by the constructor and again by every sync() or
 /// prefault(): call one of them from a housekeeping thread often enough that the appends between
 /// two calls fit in `prefault_bytes`.
+///
+/// Memory: with `lock`, only that window is locked (mlock); each prefault() moves it with the tail and
+/// releases the pages behind it (they are in the file and the page cache, and nothing reads them
+/// until the next open). `prefault_bytes = SIZE_MAX` locks and prefaults the whole file.
 class Journal {
 public:
     struct Header {
@@ -52,26 +60,37 @@ public:
     struct Options {
         std::string path;
         std::size_t capacity{256u << 20};  ///< file size for a new journal
-        bool lock{true};                   ///< mlock the file: its pages are never swapped out
+        bool lock{true};                   ///< mlock the write window (`prefault_bytes` from the tail)
         std::size_t prefault_bytes{4u << 20};  ///< bytes ahead of the tail kept write-faulted, see prefault()
+        bool preallocate{true};            ///< allocate the file's blocks (posix_fallocate) when opening it
     };
 
     explicit Journal(const Options& options) {
         const bool exists = std::filesystem::exists(options.path);
         file_.initialize({.filename = options.path,
                           .writable = true,
-                          .lock = options.lock,
+                          .lock = false,  // the write window only, below
                           .create = true,
                           .mode = 0644,
                           .size = exists ? 0 : options.capacity});
         if (file_.size() < sizeof(Header)) {
             QUARK_THROW(QuarkError{fmtlib::format("journal {} is too small: {} bytes", options.path, file_.size())});
         }
+        if (options.preallocate) preallocate(options.path, file_.size());
         const Scan s = scan(file_.addr(), file_.size(), [](uint64_t, std::span<const uint8_t>) {});
         tail_ = s.end;
         last_seq_ = s.last_seq;
         torn_bytes_ = nonzero_extent(file_.addr() + tail_, file_.size() - tail_);
         prefault_bytes_ = options.prefault_bytes;
+        lock_ = options.lock;
+        // the scans mapped every page: those past the write window are only appended to much later
+        if (const std::size_t end = window_end(tail_); end < file_.size()) {
+            (void)::madvise(file_.addr() + end, file_.size() - end, MADV_DONTNEED);
+        }
+        if (lock_ && !move_lock(tail_ / page_size() * page_size(), window_end(tail_))) {
+            QUARK_THROW(QuarkError{fmtlib::format("journal {}: mlock of its write window failed: {}", options.path,
+                                                  std::strerror(errno))});
+        }
         (void)prefault();
     }
 
@@ -121,15 +140,16 @@ public:
 
     /// Write-faults the pages from the tail's page to `prefault_bytes` ahead (MADV_POPULATE_WRITE:
     /// the kernel does it without touching the bytes, so it is safe while append() writes there).
-    /// Safe from another thread. False if the kernel doesn't support it (Linux < 5.14): appends then
-    /// take a page fault per page.
+    /// With `lock`, the window is locked and the pages behind the tail's page are unlocked and
+    /// released. Safe from another thread, one caller at a time. False if the kernel doesn't support
+    /// MADV_POPULATE_WRITE (Linux < 5.14: appends then take a page fault per page) or mlock failed.
     bool prefault() const noexcept {
         const std::size_t tail = load_tail();
         const std::size_t begin = tail / page_size() * page_size();
-        // saturating: a huge prefault_bytes (e.g. SIZE_MAX for "the whole file") must not wrap
-        const std::size_t end = prefault_bytes_ >= file_.size() - tail ? file_.size() : tail + prefault_bytes_;
-        if (prefault_bytes_ == 0 || begin >= end) return true;
-        return ::madvise(file_.addr() + begin, end - begin, MADV_POPULATE_WRITE) == 0;
+        const std::size_t end = window_end(tail);
+        const bool locked = !lock_ || move_lock(begin, end);
+        if (prefault_bytes_ == 0 || begin >= end) return locked;
+        return ::madvise(file_.addr() + begin, end - begin, MADV_POPULATE_WRITE) == 0 && locked;
     }
 
     /// Calls fn(seq, payload) for each valid record of the journal at `path`, in order. Returns the
@@ -143,6 +163,43 @@ public:
 
 private:
     MMapFile file_;
+    bool lock_{false};
+    // the locked window [locked_begin_, locked_end_): moved by prefault(), one caller at a time
+    mutable std::size_t locked_begin_{0};
+    mutable std::size_t locked_end_{0};
+
+    /// The end of the write window: `prefault_bytes` past the tail, at most the file's end.
+    std::size_t window_end(std::size_t tail) const noexcept {
+        // saturating: a huge prefault_bytes (SIZE_MAX for "the whole file") must not wrap
+        return prefault_bytes_ >= file_.size() - tail ? file_.size() : round_up_to_page(tail + prefault_bytes_);
+    }
+
+    /// Locks [begin, end) and unlocks and releases [locked_begin_, begin): the pages behind the tail's
+    /// page hold whole records, append() never writes there again. The first call (the constructor's)
+    /// also releases the pages the open's scan read.
+    bool move_lock(std::size_t begin, std::size_t end) const noexcept {
+        uint8_t* base = file_.addr();
+        const std::size_t from = std::max(begin, locked_end_);
+        if (end > from && ::mlock(base + from, end - from) != 0) return false;
+        if (begin > locked_begin_) {
+            (void)::munlock(base + locked_begin_, begin - locked_begin_);
+            (void)::madvise(base + locked_begin_, begin - locked_begin_, MADV_DONTNEED);  // shared file pages: kept in the page cache
+        }
+        locked_begin_ = begin;
+        locked_end_ = std::max(end, locked_end_);
+        return true;
+    }
+
+    static void preallocate(const std::string& path, std::size_t size) {
+        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) QUARK_THROW(QuarkError{fmtlib::format("journal {}: open: {}", path, std::strerror(errno))});
+        const int err = ::posix_fallocate(fd, 0, static_cast<off_t>(size));
+        ::close(fd);
+        if (err != 0) {
+            QUARK_THROW(QuarkError{fmtlib::format("journal {}: cannot allocate its {} MiB on disk: {}", path, size >> 20,
+                                                  std::strerror(err))});
+        }
+    }
     alignas(std::atomic_ref<std::size_t>::required_alignment) std::size_t tail_{0};
     std::size_t prefault_bytes_{0};
     uint64_t last_seq_{0};
