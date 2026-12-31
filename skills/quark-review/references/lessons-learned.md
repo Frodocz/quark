@@ -94,3 +94,17 @@ the reviewer may propose candidates but must not edit this file.
   agreeing samples (here 3 within 0.1%), and still test that alternating outliers are not adopted.
   Tests: `TestSteadyTscClock.LastingRateChangeIsAdopted`, `AlternatingOutliersAreNotAdopted`.
 - Fix commit / date: TIME-04 (2026-11-26, not yet committed)
+
+### LL-007 A comparison that converts its operand with a range-limited conversion
+- Module / file: `math/ScaleInt.h` (`operator==(double)`, `operator<=>(double)`)
+- Symptom and trigger: in release builds `ScaleInt<8>(1.0) > 1e99` was true, and so was `> NaN`. Trading's "no limit"
+  defaults are 1e99 (`SymbolInfo::kDefaultMaxPrice`, `kDefaultMaxQty`), so a `px > max_price` check would have
+  been true for every price once prices are ScaleInt. Found before trading adopted it.
+- Root cause: the comparison called `to_raw()`, whose precondition (finite, |v| < MAX_ABS_DOUBLE) is only an
+  `assert`. Out of range, the double to int64 conversion is UB (INT64_MIN on x86). A comparison looks
+  total, so callers don't expect it to inherit a conversion's precondition.
+- How to check: for every comparison between a bounded type and a wider one, test the wider type's extremes:
+  the bound itself, 1e99, max(), +-infinity, NaN, in a release build (asserts hide it in debug). Grep consumers
+  for sentinel limits (`1e99`, `numeric_limits<double>::max()`).
+  Test: `TestScaleInt.TestComparisonWithOutOfRangeDouble`.
+- Fix commit / date: MATH-01 (2026-12-31)

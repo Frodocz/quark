@@ -1,12 +1,14 @@
 // ScaleInt<SCALE, int128_t>, exact parsing (from_chars / parse) for both representations, mul() / div(),
 // try_rescale(). Extremes are taken from the live instrument lists of Binance, Bybit, OKX and Bitget.
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -302,8 +304,12 @@ TEST(Arithmetic128, MulOverflowIsReportedNotWrapped) {
     EXPECT_FALSE(mul(Px::from_raw(kI128Max), Qty::from_raw(2), out));
     EXPECT_EQ(out.get_raw(), 5);  // untouched
     DoubleE8 out64 = DoubleE8::from_raw(5);
-    EXPECT_FALSE(mul(DoubleE8::from_raw(std::numeric_limits<int64_t>::max()), DoubleE8::from_raw(2), out64));
+    const DoubleE8 max64 = DoubleE8::from_raw(std::numeric_limits<int64_t>::max());
+    EXPECT_FALSE(mul(max64, DoubleE8(2.0), out64));
     EXPECT_EQ(out64.get_raw(), 5);
+    // the raw product exceeds int64, the result (92233720368.54775807 * 0.00000002) doesn't
+    ASSERT_TRUE(mul(max64, DoubleE8::from_raw(2), out64));
+    EXPECT_EQ(str(out64), "1844.67440737");
 }
 
 TEST(Arithmetic128, Div) {
@@ -385,4 +391,36 @@ TEST(Hash128, DistinctValues) {
         set.insert(Px::from_raw(i));
     }
     EXPECT_EQ(set.size(), 1999u);  // i = 0 inserted twice
+}
+
+template <int S>
+void check_max_abs_double() {
+    using T = ScaleInt<S, int128_t>;
+    const double below = std::nextafter(T::MAX_ABS_DOUBLE, 0.0);
+    ASSERT_LT(below * T::SCALE_AS_DOUBLE, TWO_POW_63 * TWO_POW_63 * 2.0) << "E" << S;
+    T x;
+    ASSERT_TRUE(T::try_from_double(below, x)) << "E" << S;
+    EXPECT_GT(x.get_raw(), kI128Max / 100 * 99) << "E" << S;
+    ASSERT_TRUE(T::try_from_double(-below, x)) << "E" << S;
+    EXPECT_LT(x.get_raw(), kI128Min / 100 * 99) << "E" << S;
+    EXPECT_FALSE(T::try_from_double(T::MAX_ABS_DOUBLE, x)) << "E" << S;
+}
+
+TEST(Double128, MaxAbsDoubleBoundaryAllScales) {
+    [&]<int... I>(std::integer_sequence<int, I...>) {
+        (check_max_abs_double<I + 1>(), ...);
+    }(std::make_integer_sequence<int, 18>{});
+}
+
+// The text around 2^64, where to_chars changes from 64-bit to 128-bit arithmetic
+TEST(Format128, AroundTheUint64Limit) {
+    const int128_t two64 = static_cast<int128_t>(1) << 64;
+    EXPECT_EQ(str(Px::from_raw(two64 - 1)), "1844674.4073709551615");
+    EXPECT_EQ(str(Px::from_raw(two64)), "1844674.4073709551616");
+    EXPECT_EQ(str(Px::from_raw(-two64)), "-1844674.4073709551616");
+    EXPECT_EQ(str(E18::from_raw(two64 + 1)), "18.446744073709551617");
+    for (int i = -1000; i <= 1000; ++i) {
+        check_round_trip<Px>(two64 + i);
+        check_round_trip<E18>(-two64 + i);
+    }
 }

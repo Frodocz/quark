@@ -17,8 +17,9 @@
 //     T's minimum (whose negation does not fit): see uabs, abs and the *_overflow helpers
 //   * integer helpers accept int128_t / uint128_t too (Integer / SignedInteger, Int128.h)
 //   * the division helpers take a positive divisor; when it is a compile time constant (or
-//     becomes one after inlining) the compiler replaces the ~40 cycle 64-bit idiv with a
-//     multiply and shift, or a mask/shift for powers of two
+//     becomes one after inlining) the compiler replaces the 64-bit idiv (~10 cycles on Zen 3 and
+//     Ice Lake or newer, ~40 on older Intel CPUs) with a multiply and shift, or a mask/shift for
+//     powers of two. A 128-bit division is a library call (__divmodti4) even by a constant
 
 QUARK_BEGIN_NAMESPACE
 
@@ -46,7 +47,14 @@ template <class T>
 
 template <std::floating_point T>
 [[nodiscard]] constexpr T abs(T x) noexcept {
-    return x < T{0} ? -x : x;
+    // clears the sign bit, also of -0.0 (which x < 0 ? -x : x would keep); constexpr in GCC and Clang
+    if constexpr (std::same_as<std::remove_cv_t<T>, float>) {
+        return __builtin_fabsf(x);
+    } else if constexpr (std::same_as<std::remove_cv_t<T>, double>) {
+        return __builtin_fabs(x);
+    } else {
+        return __builtin_fabsl(x);
+    }
 }
 
 // False for NaN and +-infinity. Uses only ordering comparisons (no ==, !=), so it is clean

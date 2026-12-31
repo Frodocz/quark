@@ -20,9 +20,9 @@ static_assert(math::equals(1.0, 1.0 + 4 * kEps));
 static_assert(!math::equals(1.0, 1.0 + 8 * kEps));
 static_assert(math::equals(0.1 + 0.2, 0.3));
 static_assert(math::equals(0.0, -0.0));
-static_assert(math::is_zero(0.0));
-static_assert(!math::is_zero(1e-300));
-static_assert(math::is_zero(1e-13, {.abs = 1e-12}));
+static_assert(math::is_zero(0.0, 0.0));
+static_assert(!math::is_zero(1e-300, 0.0));
+static_assert(math::is_zero(1e-13, 1e-12));
 static_assert(math::greater(2.0, 1.0));
 static_assert(!math::greater(1.0, 1.0 + kEps));
 static_assert(math::less_than(1.0, 2.0));
@@ -32,6 +32,12 @@ static_assert(math::equals(1.0f, 1.0f + 4 * std::numeric_limits<float>::epsilon(
 static_assert(math::equals(kInf, kInf));
 static_assert(!math::equals(kInf, 1e308));
 static_assert(!math::equals(1e308, -1e308));  // a - b overflows; must not report equal
+
+// is_zero has no default tolerance, and takes no relative one (it would be ignored)
+template <class T>
+concept IsZeroWithoutTolerance = requires(T x) { math::is_zero(x); };
+template <class T>
+concept IsZeroWithTolerance = requires(T x, Tolerance<T> tol) { math::is_zero(x, tol); };
 
 }  // namespace
 
@@ -71,11 +77,11 @@ TEST_F(TestDoubleOps, NearZeroNeedsAbsoluteTolerance) {
     EXPECT_TRUE(math::equals(1e-20, 0.0, {.abs = 1e-12}));
     EXPECT_TRUE(math::equals(1e-20, -1e-20, {.abs = 1e-12}));
     EXPECT_FALSE(math::equals(1e-9, 0.0, {.abs = 1e-12}));
-    EXPECT_TRUE(math::is_zero(1e-13, {.abs = 1e-12}));
-    EXPECT_FALSE(math::is_zero(1e-11, {.abs = 1e-12}));
-    EXPECT_TRUE(math::is_zero(-0.0));
-    EXPECT_FALSE(math::is_zero(1e-300));
-    EXPECT_TRUE(math::is_zero(0.1 + 0.2 - 0.3, {.abs = 1e-15}));
+    EXPECT_TRUE(math::is_zero(1e-13, 1e-12));
+    EXPECT_FALSE(math::is_zero(1e-11, 1e-12));
+    EXPECT_TRUE(math::is_zero(-0.0, 0.0));
+    EXPECT_FALSE(math::is_zero(1e-300, 0.0));
+    EXPECT_TRUE(math::is_zero(0.1 + 0.2 - 0.3, 1e-15));
 }
 
 TEST_F(TestDoubleOps, CustomRelativeTolerance) {
@@ -104,7 +110,7 @@ TEST_F(TestDoubleOps, NaNIsAlwaysFalse) {
         EXPECT_FALSE(math::less_or_equal(kNaN, other));
         EXPECT_FALSE(math::less_or_equal(other, kNaN));
     }
-    EXPECT_FALSE(math::is_zero(kNaN, {.abs = 1.0}));
+    EXPECT_FALSE(math::is_zero(kNaN, 1.0));
 }
 
 TEST_F(TestDoubleOps, Infinities) {
@@ -118,7 +124,7 @@ TEST_F(TestDoubleOps, Infinities) {
     EXPECT_TRUE(math::greater_or_equal(kInf, kInf));
     EXPECT_TRUE(math::less_or_equal(-kInf, kInf));
     EXPECT_FALSE(math::greater(kInf, kInf));
-    EXPECT_FALSE(math::is_zero(kInf, {.abs = 1e300}));
+    EXPECT_FALSE(math::is_zero(kInf, 1e300));
 }
 
 TEST_F(TestDoubleOps, FloatType) {
@@ -126,7 +132,7 @@ TEST_F(TestDoubleOps, FloatType) {
     EXPECT_TRUE(math::equals(1.0f, 1.0f + 2 * e));
     EXPECT_FALSE(math::equals(1.0f, 1.0f + 16 * e));
     EXPECT_TRUE(math::greater(1.0f, 0.5f));
-    EXPECT_TRUE(math::is_zero(1e-9f, {.abs = 1e-6f}));
+    EXPECT_TRUE(math::is_zero(1e-9f, 1e-6f));
 }
 
 TEST_F(TestDoubleOps, LongDoubleType) {
@@ -165,8 +171,8 @@ TEST_F(TestDoubleOps, DocumentedNonTransitivity) {
 TEST_F(TestDoubleOps, Subnormals) {
     constexpr double kDenormMin = std::numeric_limits<double>::denorm_min();
     constexpr double kMinNormal = std::numeric_limits<double>::min();
-    EXPECT_FALSE(math::is_zero(kDenormMin));
-    EXPECT_TRUE(math::is_zero(kDenormMin, {.abs = kMinNormal}));
+    EXPECT_FALSE(math::is_zero(kDenormMin, 0.0));
+    EXPECT_TRUE(math::is_zero(kDenormMin, kMinNormal));
     EXPECT_FALSE(math::equals(kDenormMin, 0.0));
     EXPECT_FALSE(math::equals(kDenormMin, 2 * kDenormMin));  // relative tolerance is below 1 ulp here
     EXPECT_TRUE(math::equals(kDenormMin, 2 * kDenormMin, {.abs = kMinNormal}));
@@ -174,4 +180,11 @@ TEST_F(TestDoubleOps, Subnormals) {
     EXPECT_TRUE(math::greater(kDenormMin, 0.0));
     EXPECT_TRUE(math::less_than(-kDenormMin, 0.0));
     EXPECT_TRUE(math::equals(kMinNormal, std::nextafter(kMinNormal, 0.0), {.abs = kDenormMin}));
+}
+
+TEST_F(TestDoubleOps, IsZeroNeedsAnExplicitAbsoluteTolerance) {
+    EXPECT_FALSE(IsZeroWithoutTolerance<double>);
+    EXPECT_FALSE(IsZeroWithTolerance<double>);
+    EXPECT_TRUE(math::is_zero(1e-7f, 1e-6));  // the tolerance converts to the value's type
+    EXPECT_TRUE(math::is_zero(-1e-12, 1e-12));  // the bound is inclusive
 }

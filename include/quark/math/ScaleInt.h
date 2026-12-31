@@ -12,6 +12,7 @@
 //   * double -> ScaleInt rounds to the nearest unit, ties away from zero (symmetric).
 //   * Inputs must be finite and |v| < MAX_ABS_DOUBLE. Violations assert in debug builds and
 //     are undefined (float->int overflow) in release; use try_from_double() on untrusted input.
+//     Comparisons with a double are the exception: they accept every double (see operator<=>).
 //   * A double carries ~15 significant decimal digits, so double <-> ScaleInt round trips are
 //     exact only while |raw| < 1e15. Keep hot-path state in raw integers and convert at the edges.
 //   * Integer arithmetic (+ - * unary minus, abs, rescale) has no undefined behaviour: overflow,
@@ -23,14 +24,19 @@
 //   * Parsing (from_chars / parse) is exact: decimal text converts without going through double, and text
 //     that needs more than SCALE fraction digits or doesn't fit is rejected, never rounded or wrapped.
 //   * ScaleInt x ScaleInt and ScaleInt / ScaleInt are the free functions mul() and div(), exact up to one
-//     rounding with an explicit Rounding mode; they return false instead of overflowing.
+//     rounding with an explicit Rounding mode; they return false when the result doesn't fit.
+//   * Raw values and integer factors must be integers that fit in Rep: floating point and wider types
+//     don't compile, instead of being truncated (floor_to_tick_raw(0.01) would divide by zero).
 //
-// Tick rounding cost: a 64-bit division by a runtime tick is ~40 cycles. Use, from fastest:
+// Tick rounding, from the fastest form:
 //   * floor_to_tick<TICK_RAW>()  tick known at compile time: multiply + shift (any constant)
-//   * floor_to_tick(TickSize)    tick converted once per instrument; power of ten ticks (0.01,
-//                                1e-8, ...) dispatch to a compile-time divisor, others use idiv
-//   * floor_to_tick_raw(int64_t) runtime integer tick: one idiv
+//   * floor_to_tick(TickSize)    tick converted once per instrument: one division
+//   * floor_to_tick_raw(Rep)     runtime integer tick: one division
 //   * floor_to_tick(double)      converts the tick on every call
+// With int128_t every form makes one 128-bit division (__divmodti4), also for a compile-time tick.
+//
+// Rounding a double to a tick rounds twice: to this scale, then to the tick. A value within half a unit
+// of a tie can so move to the other side: 2000000.4999999 at E6 is 2000000.5, which rounds to 2000001.
 
 #include "quark/Attributes.h"
 #include "quark/math/DoubleOps.h"
@@ -75,6 +81,12 @@ enum class Rounding : uint8_t {
 
 namespace detail {
 
+// Types that a raw value or an integer factor must not be passed as: converting them to Rep could lose
+// digits (floating point) or wrap (a wider range, e.g. uint64_t or int128_t for Rep = int64_t).
+template <class T, class Rep>
+concept LossyRaw = std::floating_point<T> ||
+                   (Integer<T> && std::numeric_limits<T>::digits > std::numeric_limits<Rep>::digits);
+
 // v / d rounded as requested, d > 0. Exact, no overflow for any v.
 template <SignedInteger T>
 [[nodiscard]] constexpr T div_rounded(T v, T d, Rounding r) noexcept {
@@ -113,7 +125,7 @@ template <SignedInteger T>
 
 // A positive tick size in raw units of ScaleInt<SCALE, Rep>, converted once (e.g. per instrument).
 // Remembers whether the tick is a power of ten in raw units, which covers most exchange ticks
-// (0.01 at E8 is 10^6, 1e-8 at E8 is 1), so the rounding can use a compile-time divisor.
+// (0.01 at E8 is 10^6, 1e-8 at E8 is 1), see visit().
 template <int SCALE, class Rep = int64_t>
 class TickSize {
 public:
@@ -126,6 +138,8 @@ public:
     constexpr explicit TickSize(double tick) noexcept : TickSize(ValueT::tick_to_raw(tick), Raw{}) {}
 
     [[nodiscard]] static constexpr TickSize from_raw(Rep tick_raw) noexcept { return TickSize(tick_raw, Raw{}); }
+    template <detail::LossyRaw<Rep> R>
+    static constexpr TickSize from_raw(R) = delete;
 
     // Checked conversion from a value (e.g. parsed exactly from an exchange's "0.0000000000001"): false
     // unless the tick is positive.
@@ -145,8 +159,10 @@ public:
         }
         const double scaled = tick * ValueT::SCALE_AS_DOUBLE;
         const Rep raw = ValueT::to_raw(tick);
-        // a tick parsed from decimal text scales to within a few ulps of a whole number
-        if (raw <= 0 || math::abs(scaled - static_cast<double>(raw)) > 1e-6 * math::max(scaled, 1.0)) {
+        // A tick parsed from decimal text scales to within 2 ulps of a whole number. From about 5e14 units
+        // on, a double can't tell a whole number of units from a fraction, and every tick passes.
+        if (raw <= 0 ||
+            math::abs(scaled - static_cast<double>(raw)) > 4 * std::numeric_limits<double>::epsilon() * scaled) {
             return false;
         }
         out = TickSize(raw, Raw{});
@@ -163,7 +179,8 @@ public:
 
     // Calls f(d) where d is the raw tick: a std::integral_constant<Rep, 10^k> when the tick is a
     // power of ten up to 10^18 (the divisor is then a compile time constant once f is inlined), the
-    // Rep value otherwise. Branches only on pow10_exponent(), which is perfectly predictable.
+    // Rep value otherwise. For work that gains from a constant divisor by more than the dispatch costs;
+    // a single 64-bit division doesn't on current CPUs, so the tick rounding below divides by raw().
     template <class F>
     QUARK_ALWAYS_INLINE constexpr auto visit(F&& f) const noexcept {
         return visit_pow10(f, std::make_index_sequence<std::numeric_limits<int64_t>::digits10 + 1>{});
@@ -229,6 +246,8 @@ public:
         ret.v_ = raw;
         return ret;
     }
+    template <detail::LossyRaw<Rep> R>
+    static constexpr SelfT from_raw(R) = delete;
 
     // Round to nearest unit, ties away from zero (llround of the scaled value), branch-free.
     // Adds the largest double below 0.5, then truncates: adding 0.5 itself would round twice
@@ -252,12 +271,15 @@ public:
         return true;
     }
 
-    // Division (not multiplication by TICK) so the result is the double nearest to the decimal value.
+    // Division (not multiplication by TICK), so the result is the double nearest to the decimal value while
+    // |raw| <= 2^53. Beyond that the raw value is rounded to a double first, and the result can be 1 ulp off.
     [[nodiscard]] constexpr double as_double() const noexcept { return static_cast<double>(v_) / SCALE_AS_DOUBLE; }
 
     [[nodiscard]] constexpr Rep get_raw() const noexcept { return v_; }
 
     constexpr void set_raw(Rep raw) noexcept { v_ = raw; }
+    template <detail::LossyRaw<Rep> R>
+    void set_raw(R) = delete;
 
     constexpr SelfT& operator=(double v) noexcept {
         v_ = to_raw(v);
@@ -340,22 +362,22 @@ public:
 
     // Tick converted once (e.g. per instrument).
     constexpr SelfT& round_to_tick(const TickSize<SCALE, Rep>& tick) noexcept {
-        v_ = tick.visit([v = v_](auto d) { return round_to_multiple(v, static_cast<Rep>(d)); });
+        v_ = round_to_multiple(v_, tick.raw());
         return *this;
     }
 
     constexpr SelfT& floor_to_tick(const TickSize<SCALE, Rep>& tick) noexcept {
-        v_ = tick.visit([v = v_](auto d) { return floor_to_multiple(v, static_cast<Rep>(d)); });
+        v_ = floor_to_multiple(v_, tick.raw());
         return *this;
     }
 
     constexpr SelfT& ceil_to_tick(const TickSize<SCALE, Rep>& tick) noexcept {
-        v_ = tick.visit([v = v_](auto d) { return ceil_to_multiple(v, static_cast<Rep>(d)); });
+        v_ = ceil_to_multiple(v_, tick.raw());
         return *this;
     }
 
     [[nodiscard]] constexpr bool is_multiple_of_tick(const TickSize<SCALE, Rep>& tick) const noexcept {
-        return tick.visit([v = v_](auto d) { return is_multiple_of(v, static_cast<Rep>(d)); });
+        return is_multiple_of(v_, tick.raw());
     }
 
     // Runtime integer tick (tick_raw > 0): one division (64-bit, or 128-bit for int128_t).
@@ -377,6 +399,16 @@ public:
     [[nodiscard]] constexpr bool is_multiple_of_tick_raw(Rep tick_raw) const noexcept {
         return is_multiple_of(v_, tick_raw);
     }
+
+    // a double tick here is a mistake: it would be truncated, 0.01 to a division by zero
+    template <detail::LossyRaw<Rep> R>
+    SelfT& round_to_tick_raw(R) = delete;
+    template <detail::LossyRaw<Rep> R>
+    SelfT& floor_to_tick_raw(R) = delete;
+    template <detail::LossyRaw<Rep> R>
+    SelfT& ceil_to_tick_raw(R) = delete;
+    template <detail::LossyRaw<Rep> R>
+    bool is_multiple_of_tick_raw(R) const = delete;
 
     // Convenience overloads converting the tick on every call. A tick that is finer than this
     // type's resolution, not positive, not finite or too large leaves the value unchanged.
@@ -405,11 +437,11 @@ public:
     [[nodiscard]] constexpr SelfT operator-() const noexcept { return from_raw(sub_raw(0, v_)); }
     [[nodiscard]] constexpr SelfT operator*(Rep k) const noexcept { return from_raw(mul_raw(v_, k)); }
     [[nodiscard]] friend constexpr SelfT operator*(Rep k, const SelfT x) noexcept { return x * k; }
-    // would silently truncate the factor to an integer (px * 1.5 == px); scale explicitly instead
-    template <std::floating_point F>
-    SelfT operator*(F) const = delete;
-    template <std::floating_point F>
-    friend SelfT operator*(F, const SelfT) = delete;
+    // would silently truncate the factor to an integer (px * 1.5 == px) or wrap it; convert explicitly
+    template <detail::LossyRaw<Rep> R>
+    SelfT operator*(R) const = delete;
+    template <detail::LossyRaw<Rep> R>
+    friend SelfT operator*(R, const SelfT) = delete;
 
     constexpr SelfT& operator+=(const SelfT rhs) noexcept {
         v_ = add_raw(v_, rhs.v_);
@@ -429,8 +461,20 @@ public:
     // Convenient at the edges, but each call pays a multiply + round, and comparisons are lossy:
     // ScaleInt<2>(0.12) == 0.1249 is true. Keep these out of tight loops and exact checks.
 
-    [[nodiscard]] constexpr bool operator==(double rhs) const noexcept { return v_ == to_raw(rhs); }
-    [[nodiscard]] constexpr auto operator<=>(double rhs) const noexcept { return v_ <=> to_raw(rhs); }
+    // Unlike the arithmetic below, comparisons accept every double: one outside the range of this type (a
+    // "no limit" 1e99, an infinity) is less or greater than every value, NaN is unordered.
+    [[nodiscard]] constexpr bool operator==(double rhs) const noexcept {
+        return math::abs(rhs) < MAX_ABS_DOUBLE && v_ == to_raw(rhs);
+    }
+    [[nodiscard]] constexpr std::partial_ordering operator<=>(double rhs) const noexcept {
+        if (math::abs(rhs) < MAX_ABS_DOUBLE) [[likely]] {
+            return v_ <=> to_raw(rhs);
+        }
+        if (rhs > 0.0) {
+            return std::partial_ordering::less;
+        }
+        return rhs < 0.0 ? std::partial_ordering::greater : std::partial_ordering::unordered;
+    }
 
     [[nodiscard]] constexpr SelfT operator+(double rhs) const noexcept { return from_raw(add_raw(v_, to_raw(rhs))); }
     [[nodiscard]] constexpr SelfT operator-(double rhs) const noexcept { return from_raw(sub_raw(v_, to_raw(rhs))); }
@@ -454,12 +498,17 @@ public:
         if (v_ < 0) {
             *first++ = '-';
         }
-        if constexpr (std::same_as<Rep, int64_t>) {
-            first = std::to_chars(first, first + 20, abs_v / SCALE_AS_UINT).ptr;
+        // 64-bit arithmetic wherever the value allows it: the fraction (< 10^18) always does
+        constexpr auto kScale = static_cast<uint64_t>(SCALE_AS_UINT);
+        uint64_t rem = 0;
+        if (abs_v <= UINT64_MAX) {
+            const auto low = static_cast<uint64_t>(abs_v);
+            first = std::to_chars(first, first + 20, low / kScale).ptr;
+            rem = low % kScale;
         } else {
             first = math::to_chars(first, abs_v / SCALE_AS_UINT);
+            rem = static_cast<uint64_t>(abs_v % SCALE_AS_UINT);
         }
-        URepT rem = abs_v % SCALE_AS_UINT;
         if (rem != 0) {
             *first++ = '.';
             // write all SCALE digits right to left (fixed trip count, unrolled by the compiler),
@@ -492,7 +541,8 @@ public:
     //   * no number at first: {first, errc::invalid_argument}
     //   * the value doesn't fit, or needs more than SCALE fraction digits (non-zero digits beyond the
     //     scale; trailing zeros are fine): {one past the number, errc::result_out_of_range}
-    // out is untouched on error.
+    // out is untouched on error. The digits must fit in Rep's unsigned type before a negative exponent is
+    // applied: "100000000000000000000000e-20" (1000) is out of range for int64_t.
     static constexpr std::from_chars_result from_chars(const char* first, const char* last, SelfT& out) noexcept {
         const char* p = first;
         bool negative = false;
@@ -650,6 +700,61 @@ private:
 
 // ---- ScaleInt x ScaleInt, ScaleInt / ScaleInt ------------------------------------------------------
 
+namespace detail {
+
+// mul() and div() with intermediates in W: false when one of them or the result doesn't fit
+template <class W, int OUT_SCALE, int S1, int S2, class Rep>
+[[nodiscard]] constexpr bool mul_in(Rep a, Rep b, Rep& out, Rounding rounding) noexcept {
+    W raw{};
+    if (mul_overflow(static_cast<W>(a), static_cast<W>(b), raw)) {
+        return false;
+    }
+    if constexpr (OUT_SCALE > S1 + S2) {
+        if (mul_overflow(raw, ipow10<W>(OUT_SCALE - S1 - S2), raw)) {
+            return false;
+        }
+    } else if constexpr (OUT_SCALE < S1 + S2) {
+        raw = div_rounded(raw, ipow10<W>(S1 + S2 - OUT_SCALE), rounding);
+    }
+    if (raw < static_cast<W>(std::numeric_limits<Rep>::min()) || raw > static_cast<W>(std::numeric_limits<Rep>::max())) {
+        return false;
+    }
+    out = static_cast<Rep>(raw);
+    return true;
+}
+
+// a * 10^K / b, b != 0
+template <class W, int K, class Rep>
+[[nodiscard]] constexpr bool div_in(Rep a, Rep b, Rep& out, Rounding rounding) noexcept {
+    W num = a;
+    W den = b;
+    if constexpr (K > 0) {
+        if (mul_overflow(num, ipow10<W>(K), num)) {
+            return false;
+        }
+    } else if constexpr (K < 0) {
+        if (mul_overflow(den, ipow10<W>(-K), den)) {
+            return false;
+        }
+    }
+    if (den < 0) {  // the rounding helpers take a positive divisor
+        if (sub_overflow(W{0}, num, num) || sub_overflow(W{0}, den, den)) {
+            return false;
+        }
+    }
+    const W raw = div_rounded(num, den, rounding);
+    if (raw < static_cast<W>(std::numeric_limits<Rep>::min()) || raw > static_cast<W>(std::numeric_limits<Rep>::max())) {
+        return false;
+    }
+    out = static_cast<Rep>(raw);
+    return true;
+}
+
+}  // namespace detail
+
+// Both work in Rep when the intermediates fit. For int64_t they fall back to 128-bit intermediates (one
+// __divmodti4 call), so only the result has to fit; for int128_t the intermediates have to fit as well.
+
 // out = a * b at OUT_SCALE: the exact product (scale S1 + S2) rounded once. False, with out untouched,
 // on overflow. E.g. notional = price * quantity:  mul(px, qty, notional, Rounding::HalfAway).
 template <int OUT_SCALE, int S1, int S2, class Rep>
@@ -657,18 +762,14 @@ template <int OUT_SCALE, int S1, int S2, class Rep>
                                  Rounding rounding = Rounding::HalfAway) noexcept {
     static_assert(S1 + S2 - OUT_SCALE <= std::numeric_limits<Rep>::digits10, "product scale too far from OUT_SCALE");
     Rep raw{};
-    if (mul_overflow(a.get_raw(), b.get_raw(), raw)) {
-        return false;
+    bool ok = detail::mul_in<Rep, OUT_SCALE, S1, S2>(a.get_raw(), b.get_raw(), raw, rounding);
+    if constexpr (std::same_as<Rep, int64_t>) {
+        ok = ok || detail::mul_in<int128_t, OUT_SCALE, S1, S2>(a.get_raw(), b.get_raw(), raw, rounding);
     }
-    if constexpr (OUT_SCALE > S1 + S2) {
-        if (mul_overflow(raw, ipow10<Rep>(OUT_SCALE - S1 - S2), raw)) {
-            return false;
-        }
-    } else if constexpr (OUT_SCALE < S1 + S2) {
-        raw = detail::div_rounded(raw, ipow10<Rep>(S1 + S2 - OUT_SCALE), rounding);
+    if (ok) {
+        out = ScaleInt<OUT_SCALE, Rep>::from_raw(raw);
     }
-    out = ScaleInt<OUT_SCALE, Rep>::from_raw(raw);
-    return true;
+    return ok;
 }
 
 // out = a / b at OUT_SCALE, rounded once. False, with out untouched, when b is zero or on overflow.
@@ -680,27 +781,18 @@ template <int OUT_SCALE, int S1, int S2, class Rep>
     constexpr int k = OUT_SCALE + S2 - S1;
     static_assert(k <= std::numeric_limits<Rep>::digits10 && -k <= std::numeric_limits<Rep>::digits10,
                   "scales too far apart");
-    Rep num = a.get_raw();
-    Rep den = b.get_raw();
-    if (den == 0) {
+    if (b.is_zero()) {
         return false;
     }
-    if constexpr (k > 0) {
-        if (mul_overflow(num, ipow10<Rep>(k), num)) {
-            return false;
-        }
-    } else if constexpr (k < 0) {
-        if (mul_overflow(den, ipow10<Rep>(-k), den)) {
-            return false;
-        }
+    Rep raw{};
+    bool ok = detail::div_in<Rep, k>(a.get_raw(), b.get_raw(), raw, rounding);
+    if constexpr (std::same_as<Rep, int64_t>) {
+        ok = ok || detail::div_in<int128_t, k>(a.get_raw(), b.get_raw(), raw, rounding);
     }
-    if (den < 0) {  // the rounding helpers take a positive divisor
-        if (sub_overflow(Rep{0}, num, num) || sub_overflow(Rep{0}, den, den)) {
-            return false;
-        }
+    if (ok) {
+        out = ScaleInt<OUT_SCALE, Rep>::from_raw(raw);
     }
-    out = ScaleInt<OUT_SCALE, Rep>::from_raw(detail::div_rounded(num, den, rounding));
-    return true;
+    return ok;
 }
 
 using DoubleE4 = ScaleInt<4>;
@@ -738,6 +830,8 @@ QUARK_ALWAYS_INLINE constexpr auto visit_scale(double abs_x, F&& f) {
 
 }  // namespace detail
 
+// Decimal text for logs and display, at most 13 fraction digits (fewer for larger values, see the pivots):
+// 1e-14 gives "0". Use std::to_chars where every digit counts.
 QUARK_ALWAYS_INLINE SmallStrBuf double_to_string(double x) noexcept {
     const double abs_x = math::abs(x);
     if (abs_x < E4_PIVOT) {
@@ -777,6 +871,8 @@ QUARK_ALWAYS_INLINE constexpr double round_double(double base_val, double x) noe
 }
 
 // NaN, infinities and |x| >= MAX_SUPPORT_DOUBLE are returned unchanged.
+// So is x (up to the precision for its magnitude) with a tick that is not positive, not finite, finer than
+// that precision or >= MAX_SUPPORT_DOUBLE. Rounds twice, see "Tick rounding" at the top.
 // Prefer ScaleInt::round_to_tick_raw / TickSize with a pre-converted tick in hot paths.
 QUARK_ALWAYS_INLINE constexpr double round_to_tick(double x, double tick) noexcept {
     const double abs_x = math::abs(x);
@@ -784,7 +880,12 @@ QUARK_ALWAYS_INLINE constexpr double round_to_tick(double x, double tick) noexce
         return x;
     }
     return detail::visit_scale(abs_x, [x, tick](auto s) {
-        decltype(s) v(x);
+        using T = decltype(s);
+        // too large for the scale chosen for x, so more than twice |x|: the nearest multiple is 0
+        if (tick >= T::MAX_ABS_DOUBLE && tick < MAX_SUPPORT_DOUBLE) [[unlikely]] {
+            return 0.0;
+        }
+        T v(x);
         return v.round_to_tick(tick).as_double();
     });
 }

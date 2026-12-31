@@ -1,6 +1,7 @@
 #include "quark/math/MathOps.h"
 #include "gtest/gtest.h"
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -175,4 +176,13 @@ TEST(TestMathOps, FloatingHelpers) {
     EXPECT_FLOAT_EQ(math::abs(-0.25f), 0.25f);
     EXPECT_DOUBLE_EQ(math::max(1.0, kNaN), 1.0);  // a < b ? b : a: NaN second is ignored
     EXPECT_DOUBLE_EQ(math::min(1.0, kNaN), 1.0);
+}
+
+TEST(TestMathOps, AbsClearsTheSignOfZero) {
+    EXPECT_FALSE(std::signbit(math::abs(-0.0)));
+    EXPECT_FALSE(std::signbit(math::abs(-0.0f)));
+    EXPECT_FALSE(std::signbit(math::abs(-0.0L)));
+    EXPECT_FALSE(std::signbit(math::abs(0.0)));
+    EXPECT_EQ(math::abs(-kInf), kInf);
+    EXPECT_TRUE(std::isnan(math::abs(kNaN)));
 }

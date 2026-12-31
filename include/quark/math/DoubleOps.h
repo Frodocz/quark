@@ -5,9 +5,10 @@
 
 #include <concepts>
 #include <limits>
+#include <type_traits>
 
 // Tolerance-based comparison for floating point values (model outputs, analytics).
-// Do NOT use these for prices or quantities: keep those in ScaledInt / tick indices
+// Do NOT use these for prices or quantities: keep those in ScaleInt / tick indices
 // and compare integers exactly.
 //
 // Semantics (for non-NaN inputs exactly one of greater / less_than / equals is true):
@@ -16,7 +17,10 @@
 //   less_than(a, b)        a < b  and not equals(a, b)
 //   greater_or_equal(a, b) a > b  or  equals(a, b)
 //   less_or_equal(a, b)    a < b  or  equals(a, b)
-//   is_zero(x)             |x| <= tol.abs      (tol.rel is meaningless against zero)
+//   is_zero(x, abs_tol)    |x| <= abs_tol      (a relative tolerance is meaningless against zero)
+//
+// Comparing with zero: the default tolerance is relative only, so equals(x, 0.0) is an exact comparison.
+// Use is_zero(x, abs_tol), or set .abs.
 //
 // Properties:
 //   * constexpr and noexcept; built on the helpers in MathOps.h, no <cmath> needed
@@ -43,9 +47,11 @@ struct Tolerance {
     T abs = T{0};
 };
 
+// No default tolerance: how small counts as zero depends on the domain (1e-13 is a valid tick of some
+// coins). Pass 0 for an exact check.
 template <std::floating_point T>
-[[nodiscard]] constexpr bool is_zero(T x, Tolerance<T> tol = {}) noexcept {
-    return math::abs(x) <= tol.abs;
+[[nodiscard]] constexpr bool is_zero(T x, std::type_identity_t<T> abs_tol) noexcept {
+    return math::abs(x) <= abs_tol;
 }
 
 template <std::floating_point T>

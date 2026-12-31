@@ -4,6 +4,30 @@ All notable changes to quark are listed here. quark follows [semantic versioning
 the major version changes with incompatible API or ABI changes, so `find_package(quark 1.0)` accepts
 any 1.x and `libquark.so.1` stays binary compatible across 1.x releases.
 
+## [Unreleased]
+
+### Changed
+
+- `math::is_zero(x, abs_tol)` takes a required absolute tolerance instead of a `Tolerance` that defaulted to an
+  exact comparison and whose `.rel` was ignored. Replace `is_zero(x)` with `is_zero(x, 0.0)`, and
+  `is_zero(x, {.abs = e})` with `is_zero(x, e)`.
+- `ScaleInt <=> double` returns `std::partial_ordering` (was `std::strong_ordering`): NaN is unordered.
+- `ScaleInt` / `TickSize` raw interfaces (`from_raw`, `set_raw`, `*_tick_raw`, `operator*`) don't compile with a
+  floating point argument or an integer type wider than the representation (`uint64_t` for `int64_t`), which
+  were truncated: `floor_to_tick_raw(0.01)` divided by zero.
+- `TickSize::try_from_double` rejects every tick that isn't a whole number of units. Above about 5e5 units it
+  accepted any tick (1.000000004 at E8 became 1).
+- `mul()` / `div()` of `int64_t` values fail only when the result doesn't fit; they failed when an intermediate
+  overflowed, e.g. 65000 * 0.1 at E8.
+- Tick rounding with a `TickSize` and formatting of `ScaleInt<SCALE, int128_t>` are faster.
+
+### Fixed
+
+- Comparing a `ScaleInt` with a double outside its range (1e99, infinity) or NaN gave wrong results in release
+  builds: `px > 1e99` was true.
+- `math::round_to_tick(x, tick)` returned x for a tick far above it (5 with tick 1e6) instead of 0.
+- `math::abs(-0.0)` is +0.0.
+
 ## [1.3.3]
 
 ### Added

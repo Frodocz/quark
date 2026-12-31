@@ -1161,3 +1161,196 @@ TEST_F(TestScaleInt, TestTickSizeBelowOneUnitIsHarmlessInRelease) {
     EXPECT_EQ(x.get_raw(), 123'456'789);
 }
 #endif
+
+// ---- comparison with doubles outside the representable range ------------------------------------
+template <class T>
+static void check_out_of_range_comparisons() {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    for (const T x : {T(1.0), T(-1.0), T{}, T::from_raw(std::numeric_limits<typename T::RepT>::max()),
+                      T::from_raw(std::numeric_limits<typename T::RepT>::min())}) {
+        // 1e99 is a typical "no limit" default of a maximum price or quantity
+        for (const double big : {T::MAX_ABS_DOUBLE, 1e99, std::numeric_limits<double>::max(), kInf}) {
+            EXPECT_TRUE(x < big) << big;
+            EXPECT_TRUE(x <= big) << big;
+            EXPECT_FALSE(x > big) << big;
+            EXPECT_FALSE(x >= big) << big;
+            EXPECT_FALSE(x == big) << big;
+            EXPECT_TRUE(x > -big) << big;
+            EXPECT_TRUE(x >= -big) << big;
+            EXPECT_FALSE(x < -big) << big;
+            EXPECT_FALSE(x == -big) << big;
+            EXPECT_TRUE(big > x) << big;  // reversed operands
+        }
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        EXPECT_FALSE(x < nan);
+        EXPECT_FALSE(x <= nan);
+        EXPECT_FALSE(x > nan);
+        EXPECT_FALSE(x >= nan);
+        EXPECT_FALSE(x == nan);
+        EXPECT_TRUE(x != nan);
+        EXPECT_TRUE((x <=> nan) == std::partial_ordering::unordered);
+    }
+}
+
+TEST_F(TestScaleInt, TestComparisonWithOutOfRangeDouble) {
+    check_out_of_range_comparisons<DoubleE8>();
+    check_out_of_range_comparisons<DoubleE13>();
+    check_out_of_range_comparisons<ScaleInt<13, int128_t>>();
+}
+
+// ---- ticks that are not a whole number of units -------------------------------------------------
+TEST_F(TestScaleInt, TestTickSizeTryFromDoubleRejectsInexactLargeTicks) {
+    TickSize<8> t = TickSize<8>::from_raw(7);
+    for (double bad : {0.0051234565, 0.012345678, 0.0100000049, 1.000000004, 100.000000005}) {
+        EXPECT_FALSE(TickSize<8>::try_from_double(bad, t)) << std::setprecision(17) << bad;
+        EXPECT_EQ(t.raw(), 7);
+    }
+}
+
+TEST_F(TestScaleInt, TestTickSizeTryFromDoubleAcceptsEveryExactDecimal) {
+    std::mt19937_64 rng(5);
+    for_each_scale_1_to_13([&rng](auto sc) {
+        constexpr int S = decltype(sc)::value;
+        TickSize<S> t = TickSize<S>::from_raw(1);
+        for (int i = 0; i < 20'000; ++i) {
+            const auto raw = static_cast<int64_t>(rng() % 1'000'000'000'000'000ULL >> (i % 50)) + 1;
+            const double tick = strtod(ScaleInt<S>::from_raw(raw).to_string().c_str(), nullptr);
+            ASSERT_TRUE(TickSize<S>::try_from_double(tick, t)) << "E" << S << " raw " << raw;
+            ASSERT_EQ(t.raw(), raw) << "E" << S;
+        }
+    });
+}
+
+// ---- raw interfaces take integers that fit, nothing else ----------------------------------------
+template <class T, class R>
+concept FromRaw = requires(R r) { T::from_raw(r); };
+template <class T, class R>
+concept SetRaw = requires(T x, R r) { x.set_raw(r); };
+template <class T, class R>
+concept RoundTickRaw = requires(T x, R r) { x.round_to_tick_raw(r); };
+template <class T, class R>
+concept FloorTickRaw = requires(T x, R r) { x.floor_to_tick_raw(r); };
+template <class T, class R>
+concept CeilTickRaw = requires(T x, R r) { x.ceil_to_tick_raw(r); };
+template <class T, class R>
+concept IsMultipleRaw = requires(T x, R r) { x.is_multiple_of_tick_raw(r); };
+template <class T, class R>
+concept TimesRaw = requires(T x, R r) { x * r; };
+template <class T, class R>
+concept RawTimes = requires(T x, R r) { r * x; };
+
+template <class T, class Tick, class R>
+static void expect_raw_accepted(bool accepted) {
+    EXPECT_EQ((FromRaw<T, R>), accepted);
+    EXPECT_EQ((FromRaw<Tick, R>), accepted);
+    EXPECT_EQ((SetRaw<T, R>), accepted);
+    EXPECT_EQ((RoundTickRaw<T, R>), accepted);
+    EXPECT_EQ((FloorTickRaw<T, R>), accepted);
+    EXPECT_EQ((CeilTickRaw<T, R>), accepted);
+    EXPECT_EQ((IsMultipleRaw<T, R>), accepted);
+    EXPECT_EQ((TimesRaw<T, R>), accepted);
+    EXPECT_EQ((RawTimes<T, R>), accepted);
+}
+
+TEST_F(TestScaleInt, TestRawInterfacesRejectLossyArguments) {
+    using T64 = DoubleE8;
+    using K64 = TickSize<8>;
+    using T128 = ScaleInt<8, int128_t>;
+    using K128 = TickSize<8, int128_t>;
+    expect_raw_accepted<T64, K64, int>(true);
+    expect_raw_accepted<T64, K64, uint32_t>(true);
+    expect_raw_accepted<T64, K64, int64_t>(true);
+    expect_raw_accepted<T64, K64, long long>(true);
+    expect_raw_accepted<T64, K64, double>(false);
+    expect_raw_accepted<T64, K64, float>(false);
+    expect_raw_accepted<T64, K64, uint64_t>(false);
+    expect_raw_accepted<T64, K64, int128_t>(false);
+    expect_raw_accepted<T128, K128, int>(true);
+    expect_raw_accepted<T128, K128, uint64_t>(true);
+    expect_raw_accepted<T128, K128, int128_t>(true);
+    expect_raw_accepted<T128, K128, double>(false);
+    expect_raw_accepted<T128, K128, uint128_t>(false);
+}
+
+// ---- mul / div with int64 values: only the result has to fit ------------------------------------
+TEST_F(TestScaleInt, TestMulDivInt64RealisticValues) {
+    DoubleE8 out;
+    ASSERT_TRUE(mul(DoubleE8(65000.0), DoubleE8(0.1), out));
+    EXPECT_EQ(out.get_raw(), DoubleE8(6500.0).get_raw());
+    ASSERT_TRUE(mul(DoubleE8(-65000.0), DoubleE8(1000.0), out));
+    EXPECT_EQ(out.get_raw(), DoubleE8(-65'000'000.0).get_raw());
+    ASSERT_TRUE(div(DoubleE8(6500.0), DoubleE8(0.1), out));
+    EXPECT_EQ(out.get_raw(), DoubleE8(65000.0).get_raw());
+    ASSERT_TRUE(div(DoubleE8(-6500.0), DoubleE8(-0.1), out));
+    EXPECT_EQ(out.get_raw(), DoubleE8(65000.0).get_raw());
+
+    out = DoubleE8::from_raw(5);
+    EXPECT_FALSE(mul(DoubleE8(1e6), DoubleE8(1e6), out));  // 1e12 doesn't fit at E8
+    EXPECT_FALSE(div(DoubleE8(1e6), DoubleE8(1e-6), out));
+    EXPECT_FALSE(div(DoubleE8(1.0), DoubleE8{}, out));
+    EXPECT_EQ(out.get_raw(), 5);  // untouched
+}
+
+// Every result, and every refusal, against the same operation on int128_t values
+template <int OUT, int S1, int S2>
+static void check_mul_div_against_int128() {
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    std::mt19937_64 rng(OUT * 10000 + S1 * 100 + S2);
+    std::vector<int64_t> edges = {kMin, kMin + 1, -10, -1, 0, 1, 10, kMax - 1, kMax};
+    int fits = 0;
+    for (int i = 0; i < 40'000; ++i) {
+        const auto pick = [&] {
+            const uint64_t r = rng();
+            return r % 16 == 0 ? edges[(r >> 8) % edges.size()] : static_cast<int64_t>(rng()) >> (r >> 8) % 64;
+        };
+        const int64_t a = pick();
+        const int64_t b = pick();
+        for (const Rounding r : {Rounding::HalfAway, Rounding::Floor, Rounding::Ceil, Rounding::TowardZero}) {
+            const auto check = [&](bool ok, ScaleInt<OUT> got, bool ref_ok, ScaleInt<OUT, int128_t> ref) {
+                const bool expected = ref_ok && ref.get_raw() >= kMin && ref.get_raw() <= kMax;
+                ASSERT_EQ(ok, expected) << a << " " << b;
+                if (ok) {
+                    ASSERT_EQ(got.get_raw(), static_cast<int64_t>(ref.get_raw())) << a << " " << b;
+                    ++fits;
+                }
+            };
+            ScaleInt<OUT> got;
+            ScaleInt<OUT, int128_t> ref;
+            const auto a128 = ScaleInt<S1, int128_t>::from_raw(a);
+            const auto b128 = ScaleInt<S2, int128_t>::from_raw(b);
+            bool ok = mul(ScaleInt<S1>::from_raw(a), ScaleInt<S2>::from_raw(b), got, r);
+            check(ok, got, mul(a128, b128, ref, r), ref);
+            ok = div(ScaleInt<S1>::from_raw(a), ScaleInt<S2>::from_raw(b), got, r);
+            check(ok, got, div(a128, b128, ref, r), ref);
+            if (::testing::Test::HasFatalFailure()) return;
+        }
+    }
+    EXPECT_GT(fits, 10'000);
+}
+
+TEST_F(TestScaleInt, TestMulDivInt64MatchesInt128) {
+    check_mul_div_against_int128<8, 8, 8>();
+    check_mul_div_against_int128<4, 8, 6>();
+    check_mul_div_against_int128<13, 4, 6>();  // mul widens
+    check_mul_div_against_int128<2, 13, 4>();  // div scales the divisor
+}
+
+// ---- free function with a tick beyond the range of the scale picked for x ------------------------
+TEST_F(TestScaleInt, TestFreeRoundToTickLargeTick) {
+    EXPECT_EQ(math::round_to_tick(5.0, 1e6), 0.0);
+    EXPECT_EQ(math::round_to_tick(-5.0, 1e6), 0.0);
+    EXPECT_EQ(math::round_to_tick(9.5, 922338.0), 0.0);
+    EXPECT_EQ(math::round_to_tick(20.0, 1e10), 0.0);
+    EXPECT_EQ(math::round_to_tick(5e6, 1e13), 0.0);
+    EXPECT_EQ(math::round_to_tick(600000.0, 1e6), 1e6);
+    EXPECT_EQ(math::round_to_tick(4.9999999999, 10.0), 0.0);  // still at x's own precision
+    EXPECT_EQ(math::round_to_tick(5.0, std::numeric_limits<double>::infinity()), 5.0);  // no such tick: unchanged
+    EXPECT_EQ(math::round_to_tick(5.0, -1e6), 5.0);
+}
+
+TEST_F(TestScaleInt, TestTickSizeVisitPassesTheTick) {
+    for (int64_t raw : {int64_t{1}, int64_t{7}, int64_t{1'000'000}, int64_t{5'000'000}, ipow10<int64_t>(18)}) {
+        EXPECT_EQ(TickSize<8>::from_raw(raw).visit([](auto d) { return static_cast<int64_t>(d); }), raw);
+    }
+}
